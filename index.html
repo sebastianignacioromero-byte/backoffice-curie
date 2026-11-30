@@ -1115,19 +1115,58 @@ let lecturasTotalCiclo = 0;
 let modoRespaldo = false;
 let modoRespaldoFecha = null;
 
-async function storageGet(key, shared, fallback){
+/* ---- Ahorro de transferencia (egress) en Supabase ----
+   Supabase cobra por los datos que se descargan, y cada lista se guarda como un bloque completo.
+   kvVersiones guarda el updated_at de la versión de cada clave que hay en memoria: el respaldo
+   periódico pide primero solo key+updated_at (unos pocos bytes) y baja el valor únicamente de
+   las claves que cambiaron. La copia local del navegador guarda también esas versiones, para
+   que al recargar la página solo se baje lo que cambió desde la última vez. */
+const kvVersiones = {};
+function kvMarcar(key, updatedAt){ if(updatedAt) kvVersiones[key] = updatedAt; else delete kvVersiones[key]; }
+function kvMismaVersion(a, b){ return !!a && !!b && Date.parse(a)===Date.parse(b); }
+// {key: updated_at} de las claves pedidas que existen en el servidor, o null si la consulta falló
+async function kvVersionesServidor(keys){
+  try{
+    const { data, error } = await sb.from('kv_store').select('key,updated_at').in('key', keys);
+    if(error) throw error;
+    const out = {};
+    (data||[]).forEach(r=>{ out[r.key] = r.updated_at; });
+    return out;
+  }catch(e){ console.error('no se pudieron leer las versiones', e); return null; }
+}
+// Baja solo las claves cuya versión en el servidor no coincide con la de memoria.
+// Devuelve {key: {value, updated_at}} de las que cambiaron, o null si falló.
+async function storageGetCambiadas(keys){
   lecturasTotalCiclo++;
   try{
-    const { data, error } = await sb.from('kv_store').select('value').eq('key', key).maybeSingle();
+    const versiones = await kvVersionesServidor(keys);
+    if(!versiones) throw new Error('sin versiones');
+    const cambiadas = keys.filter(k => versiones[k] && !kvMismaVersion(kvVersiones[k], versiones[k]));
+    const out = {};
+    if(!cambiadas.length) return out;
+    const { data, error } = await sb.from('kv_store').select('key,value,updated_at').in('key', cambiadas);
     if(error) throw error;
+    (data||[]).forEach(r=>{ out[r.key] = { value:r.value, updated_at:r.updated_at }; });
+    return out;
+  }catch(e){ lecturasFallidasCiclo++; return null; }
+}
+
+// marcar=true solo cuando el valor leído pasa directo al estado en memoria (loadAll)
+async function storageGet(key, shared, fallback, marcar){
+  lecturasTotalCiclo++;
+  try{
+    const { data, error } = await sb.from('kv_store').select(marcar ? 'value,updated_at' : 'value').eq('key', key).maybeSingle();
+    if(error) throw error;
+    if(marcar) kvMarcar(key, data && data.updated_at);
     if(data && data.value!==undefined) return data.value;
     return fallback;
   }catch(e){ lecturasFallidasCiclo++; return fallback; }
 }
 async function storageSet(key, value, shared){
   try{
-    const { error } = await sb.from('kv_store').upsert({ key, value, updated_at:new Date().toISOString() });
+    const { data, error } = await sb.from('kv_store').upsert({ key, value, updated_at:new Date().toISOString() }).select('updated_at').maybeSingle();
     if(error) throw error;
+    kvMarcar(key, data && data.updated_at);
     if(pendingSaves[key]) delete pendingSaves[key];
     failStreak = 0;
     updateSaveBanner();
@@ -1159,10 +1198,23 @@ function guardarCopiaLocal(){
       calNotas: state.calNotas,
       abastecimiento: state.abastecimiento,
       pickup: state.pickup,
+      checklistTemplate: state.checklistTemplate,
+      versiones: versionesParaCopia(),
       guardadoEn: new Date().toISOString()
     };
     localStorage.setItem('curie_backoffice_copia', JSON.stringify(snapshot));
   }catch(e){ /* localStorage puede fallar (cupo lleno, etc.) — no es crítico */ }
+}
+// Solo se guardan versiones de claves cuyo valor en memoria es igual al del servidor
+// (sin cambios locales pendientes), para que al recargar no se tome por guardado algo que no lo está.
+function versionesParaCopia(){
+  const out = {};
+  Object.keys(kvVersiones).forEach(k=>{
+    if(pendingSaves[k]) return;
+    if(k==='abastecimiento:list' && typeof abSucio!=='undefined' && abSucio) return;
+    out[k] = kvVersiones[k];
+  });
+  return out;
 }
 function cargarCopiaLocal(){
   try{
@@ -1192,8 +1244,9 @@ async function flushPendingSaves(){
     const pend = pendingSaves[key];
     if(!pend) continue;
     try{
-      const { error } = await sb.from('kv_store').upsert({ key, value:pend.value, updated_at:new Date().toISOString() });
+      const { data, error } = await sb.from('kv_store').upsert({ key, value:pend.value, updated_at:new Date().toISOString() }).select('updated_at').maybeSingle();
       if(error) throw error;
+      kvMarcar(key, data && data.updated_at);
       delete pendingSaves[key];
     }catch(e){ console.error('reintento de guardado falló', key, e); anyFailed = true; }
   }
@@ -1236,8 +1289,32 @@ function showSuccessToast(){
   }, 1600);
 }
 
+// Campo de la copia local que corresponde a cada clave de loadAll
+function campoCopia(key){
+  if(key.startsWith('checklist:')) return key==='checklist:template' ? 'checklistTemplate' : 'checklistToday';
+  return ({ 'pendientes:list':'pendientes', 'notas:list':'notas', 'pedidos:list':'pedidos', 'stickers:list':'stickers',
+    'recetasdigitales:list':'recetasDigitales', 'pedidossinreceta:list':'pedidosSinReceta',
+    'stickerssinrespuesta:list':'stickersSinRespuesta', 'repartidores:list':'repartidores', 'feriados:list':'feriados',
+    'avance:estado':'avance', 'avance:historial':'avanceHistorial', 'calendario:notas':'calNotas',
+    'abastecimiento:list':'abastecimiento', 'pickup:list':'pickup' })[key];
+}
+const LOAD_KEYS = ()=>['checklist:template','pendientes:list','notas:list','pedidos:list','stickers:list','recetasdigitales:list',
+  'pedidossinreceta:list','stickerssinrespuesta:list','repartidores:list','feriados:list','avance:estado','avance:historial',
+  'checklist:'+todayStr(),'calendario:notas','abastecimiento:list','pickup:list'];
 async function loadAll(){
   lecturasFallidasCiclo = 0; lecturasTotalCiclo = 0;
+  // Si la copia local tiene la misma versión que el servidor, se usa esa en vez de bajar la lista otra vez.
+  const copiaPrev = cargarCopiaLocal();
+  const versionesPrev = (copiaPrev && copiaPrev.versiones) || {};
+  const versionesSrv = Object.keys(versionesPrev).length ? await kvVersionesServidor(LOAD_KEYS()) : null;
+  const storageGet = (key, shared, fallback) => {
+    const campo = campoCopia(key);
+    if(versionesSrv && campo && copiaPrev[campo]!==undefined && kvMismaVersion(versionesPrev[key], versionesSrv[key])){
+      kvMarcar(key, versionesSrv[key]);
+      return Promise.resolve(copiaPrev[campo]);
+    }
+    return window.storageGet(key, shared, fallback, true);
+  };
   const [template, pendientes, notas, pedidos, stickers, recetasDigitales, pedidosSinReceta, stickersSinRespuesta, repartidores, feriados, avance, avanceHistorial, checklistToday, calNotas, abastecimiento, pickup] = await Promise.all([
     storageGet('checklist:template', true, [
       {id:uid(), text:'Revisar pedidos sin asignar en Shipday'},
@@ -1319,10 +1396,16 @@ async function loadAll(){
   }
 
   state.loaded = true;
-  if(!modoRespaldo){ await procesarEntrantesShopify(); await procesarEntrantesPickup(); }
+  if(!modoRespaldo) await procesarEntrantesSiHay();
 }
 
+let refrescando = false;
 async function refreshBackground(){
+  if(refrescando) return;
+  refrescando = true;
+  try{ await refrescarCambios(); }finally{ refrescando = false; }
+}
+async function refrescarCambios(){
   lecturasFallidasCiclo = 0; lecturasTotalCiclo = 0;
   const keyMap = [
     ['pendientes:list', state.pendientes],
@@ -1341,15 +1424,17 @@ async function refreshBackground(){
     ['abastecimiento:list', state.abastecimiento],
     ['pickup:list', state.pickup]
   ];
-  const fetched = await Promise.all(keyMap.map(([k, fallback]) => storageGet(k, true, fallback)));
-  const todoFalló = lecturasTotalCiclo>0 && lecturasFallidasCiclo===lecturasTotalCiclo;
+  const cambios = await storageGetCambiadas(keyMap.map(([k]) => k));
+  const todoFalló = cambios===null;
   if(todoFalló){
     if(!modoRespaldo){ modoRespaldoFecha = new Date().toISOString(); }
     modoRespaldo = true;
   } else {
-    keyMap.forEach(([k], i) => {
+    keyMap.forEach(([k]) => {
+      if(!cambios[k]) return; // sin cambios en el servidor: no se baja de nuevo
       if(pendingSaves[k]) return; // no pisar un cambio local que todavía no se guardó en el servidor
-      const val = fetched[i];
+      const val = cambios[k].value;
+      kvMarcar(k, cambios[k].updated_at);
       if(k==='pendientes:list') state.pendientes = val;
       else if(k==='notas:list') state.notas = val;
       else if(k==='pedidos:list') state.pedidos = val;
@@ -1367,11 +1452,23 @@ async function refreshBackground(){
       else if(k==='pickup:list') state.pickup = val;
     });
     if(modoRespaldo){ modoRespaldo = false; } // se recuperó la conexión
-    guardarCopiaLocal();
+    if(Object.keys(cambios).length) guardarCopiaLocal();
     respaldoDiarioGoogleSheets();
   }
   if(!document.querySelector('.modal-overlay')) render();
-  if(!modoRespaldo){ await procesarEntrantesShopify(); await procesarEntrantesPickup(); }
+  if(!modoRespaldo) await procesarEntrantesSiHay();
+}
+/* Pregunta solo qué claves de entrada de Shopify tienen algo (sin bajar su contenido)
+   y procesa únicamente esas. Si la consulta falla, se procesan igual, como antes. */
+async function procesarEntrantesSiHay(){
+  let keys = null;
+  try{
+    const { data, error } = await sb.from('kv_store').select('key').like('key','shopify:entrantes%').neq('value','[]');
+    if(error) throw error;
+    keys = (data||[]).map(r=>r.key);
+  }catch(e){ console.error('no se pudo revisar si hay pedidos entrantes', e); }
+  if(!keys || keys.includes('shopify:entrantes')) await procesarEntrantesShopify();
+  if(!keys || keys.some(k=>k.startsWith('shopify:entrantes:pickup')) || hayDuplicadosPickup(state.pickup)) await procesarEntrantesPickup();
 }
 
 /* ---------- RENDER ---------- */
@@ -3441,8 +3538,8 @@ function escapeHtml(str){
 }
 function escapeJs(str){ return String(str).replace(/'/g,"\\'"); }
 
-function aplicarCambioRemoto(key, value){
-  if(key==='abastecimiento:maestro'){ abRecargarMaestro(); return; }
+function aplicarCambioRemoto(key, value, updatedAt){
+  if(key==='abastecimiento:maestro'){ abRecargarMaestro(value, updatedAt); return; }
   if(key.startsWith('abastecimiento:resueltos:') || key.startsWith('abastecimiento:rechazados:')){ abRemotoArchivo(key); return; }
   if(pendingSaves[key]) return; // no pisar un cambio local que todavía no se guardó
   if(value===undefined) return;
@@ -3470,6 +3567,7 @@ function aplicarCambioRemoto(key, value){
   else if(key==='abastecimiento:list') abAplicarRemota(value);
   else if(key==='pickup:list') state.pickup = value;
   else return;
+  kvMarcar(key, updatedAt); // la memoria quedó con la versión que trajo el aviso
   if(!document.querySelector('.modal-overlay')) render();
 }
 function setupRealtime(){
@@ -3478,7 +3576,14 @@ function setupRealtime(){
     .on('postgres_changes', {event:'*', schema:'public', table:'kv_store'}, (payload) => {
       const row = payload.new && Object.keys(payload.new).length ? payload.new : payload.old;
       if(!row || !row.key) return;
-      aplicarCambioRemoto(row.key, payload.new ? payload.new.value : undefined);
+      const nuevo = payload.new && Object.keys(payload.new).length ? payload.new : null;
+      if(nuevo && nuevo.value===undefined){
+        // Realtime omite las columnas grandes cuando la fila supera su límite: se baja solo esa clave
+        if(nuevo.key==='abastecimiento:maestro'){ abRecargarMaestro(); return; }
+        storageGet(nuevo.key, true, undefined, false).then(v=>aplicarCambioRemoto(nuevo.key, v, null));
+        return;
+      }
+      aplicarCambioRemoto(row.key, nuevo ? nuevo.value : undefined, nuevo ? nuevo.updated_at : null);
     })
     .subscribe();
 }
@@ -3668,12 +3773,38 @@ async function abCargarWeb(){
 }
 setInterval(()=>{ if(abMontado && !document.hidden) abCargarWeb(); }, AB_WEB_CADA_MS);
 
-async function abRecargarMaestro(){
+/* El maestro (~300 KB) es lo más pesado: se guarda una copia en este navegador con su updated_at
+   y solo se vuelve a bajar del servidor cuando alguien carga uno nuevo. */
+const AB_MAESTRO_LOCAL = 'curie_ab_maestro';
+function abMaestroLocal(){
+  try{ return JSON.parse(localStorage.getItem(AB_MAESTRO_LOCAL) || 'null'); }catch(e){ return null; }
+}
+function abGuardarMaestroLocal(m, updatedAt){
+  try{
+    if(m && updatedAt) localStorage.setItem(AB_MAESTRO_LOCAL, JSON.stringify({ updated_at:updatedAt, m:m }));
+    else localStorage.removeItem(AB_MAESTRO_LOCAL);
+  }catch(e){ /* sin espacio en el navegador: se bajará del servidor la próxima vez */ }
+}
+// valor/updatedAt: cuando el aviso en tiempo real ya trae el maestro nuevo, no hace falta pedirlo
+async function abRecargarMaestro(valor, updatedAt){
   if(!abMontado && !abMaestroCargado) return; // nadie lo ha necesitado todavía en esta pestaña del navegador
   try{
-    const { data, error } = await sb.from('kv_store').select('value').eq('key','abastecimiento:maestro').maybeSingle();
-    if(error) throw error;
-    const m = data && data.value;
+    let m = null;
+    if(valor && Array.isArray(valor.items)){
+      m = valor;
+      abGuardarMaestroLocal(m, updatedAt);
+    } else {
+      const local = abMaestroLocal();
+      const versiones = local ? await kvVersionesServidor(['abastecimiento:maestro']) : null;
+      if(local && versiones && kvMismaVersion(local.updated_at, versiones['abastecimiento:maestro'])){
+        m = local.m;
+      } else {
+        const { data, error } = await sb.from('kv_store').select('value,updated_at').eq('key','abastecimiento:maestro').maybeSingle();
+        if(error) throw error;
+        m = data && data.value;
+        abGuardarMaestroLocal(m, data && data.updated_at);
+      }
+    }
     if(m && Array.isArray(m.items)){
       abIndexar(m.items);
       abMaestroInfo = { fecha:m.fecha, archivo:m.archivo, cargadoPor:m.cargadoPor };
@@ -3754,6 +3885,7 @@ async function abGuardarMaestro(items, archivo){
   abPintarMaestro();
   abPintarStock();
   const ok = await storageSet('abastecimiento:maestro', m, true);
+  if(ok) abGuardarMaestroLocal(m, kvVersiones['abastecimiento:maestro']);
   if(!ok) alert('El maestro quedó cargado en esta pantalla, pero todavía no se pudo guardar en el servidor. Se seguirá reintentando; si recargas la página antes, habrá que volver a cargarlo.');
 }
 async function abArchivoMaestro(input){
@@ -4420,7 +4552,10 @@ async function arrancarApp(){
   await loadAll();
   render();
   setupRealtime();
-  setInterval(refreshBackground, 20000); // red de respaldo, por si la conexión en tiempo real se corta
+  // Red de respaldo por si la conexión en tiempo real se corta. Solo revisa versiones (pocos bytes)
+  // y no corre con la pestaña oculta; al volver a ella se revisa al tiro.
+  setInterval(()=>{ if(!document.hidden) refreshBackground(); }, 60000);
+  document.addEventListener('visibilitychange', ()=>{ if(!document.hidden) refreshBackground(); });
   scheduleFlush();
 }
 (async function init(){
